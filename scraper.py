@@ -1,8 +1,8 @@
 """
 3dsky.org image downloader.
 
-For each .zip file in example-directory-structure/, searches 3dsky.org for
-the model by filename (minus .zip), opens the first result, and saves the
+For each archive file in example-directory-structure/, searches 3dsky.org for
+the model by filename (minus extension), opens the first result, and saves the
 first product image as <model-name>.png in the same folder.
 """
 
@@ -17,6 +17,35 @@ from playwright.async_api import async_playwright, TimeoutError as PlaywrightTim
 
 MODELS_DIR = Path(__file__).parent / "example-directory-structure"
 
+# Compound suffixes must be checked before single suffixes (longest match first).
+_COMPOUND_SUFFIXES = [
+    ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst",
+    ".tar.lz4", ".tar.lzma", ".tar.lz",
+]
+_SINGLE_SUFFIXES = {
+    ".zip", ".rar", ".7z", ".tar",
+    ".tgz", ".tbz2", ".tbz", ".txz", ".tzst",
+    ".gz", ".bz2", ".xz", ".lzma", ".lz4", ".zst", ".lz",
+    ".cab",
+}
+
+
+def _is_archive(path: Path) -> bool:
+    name = path.name.lower()
+    return (
+        any(name.endswith(ext) for ext in _COMPOUND_SUFFIXES)
+        or path.suffix.lower() in _SINGLE_SUFFIXES
+    )
+
+
+def _archive_stem(path: Path) -> str:
+    """Return the filename with all archive suffixes stripped."""
+    name = path.name
+    for ext in _COMPOUND_SUFFIXES:
+        if name.lower().endswith(ext):
+            return name[: -len(ext)]
+    return path.stem
+
 # Candidate CSS selectors tried in order; first match wins.
 RESULT_LINK_SELECTORS = [
     "a[href*='/3dmodels/show/']",
@@ -29,20 +58,38 @@ RESULT_LINK_SELECTORS = [
     "[class*='item'] a",
 ]
 
-GALLERY_IMAGE_SELECTORS = [
-    ".swiper-slide img",
-    ".swiper img",
-    ".carousel img",
-    "[class*='gallery'] img",
-    "[class*='slider'] img",
-    "[class*='preview'] img",
-    "[class*='main'] img",
-    "picture source[srcset]",
-    "picture img",
-    "img[src*='cdn']",
-    "img[src*='img']",
-    "img[data-src]",
+
+# Attributes that carry a full-size / zoom URL, tried before falling back to src.
+_ZOOM_ATTRS = [
+    "data-zoom",
+    "data-zoom-src",
+    "data-zoom-image",
+    "data-original",
+    "data-full",
+    "data-fullsize",
+    "data-large",
+    "data-src-zoom",
+    "data-original-src",
 ]
+
+
+def _best_srcset_url(srcset: str) -> str:
+    """Return the URL with the largest width/density descriptor from a srcset string."""
+    best_url, best_val = "", 0.0
+    for entry in srcset.split(","):
+        tokens = entry.strip().split()
+        if not tokens:
+            continue
+        url = tokens[0]
+        val = 1.0
+        if len(tokens) > 1:
+            try:
+                val = float(tokens[1].rstrip("wx"))
+            except ValueError:
+                pass
+        if val > best_val:
+            best_val, best_url = val, url
+    return best_url
 
 
 async def _find_result_link(page) -> str | None:
@@ -64,58 +111,69 @@ async def _find_result_link(page) -> str | None:
 
 
 async def _find_image_url(page) -> str | None:
-    """Return the URL of the first usable product image, or None."""
+    """Return the URL of the highest-resolution product image, or None."""
 
-    # Scroll down a bit to trigger lazy-load
     await page.evaluate("window.scrollBy(0, 400)")
-    await asyncio.sleep(0.8)
+    await asyncio.sleep(1.5)
 
-    for selector in GALLERY_IMAGE_SELECTORS:
-        el = await page.query_selector(selector)
-        if not el:
-            continue
-
-        tag = await el.evaluate("e => e.tagName.toLowerCase()")
-
-        if tag == "source":
-            src = await el.get_attribute("srcset") or ""
-            # srcset can be "url 1x, url 2x" — take the last (highest-res) entry
-            src = src.split(",")[-1].strip().split(" ")[0]
-        else:
-            src = (
-                await el.get_attribute("src")
-                or await el.get_attribute("data-src")
-                or await el.get_attribute("data-lazy-src")
-                or ""
-            )
-
+    def _clean(src: str) -> str | None:
         src = src.strip()
         if not src or src.endswith(".svg"):
-            continue
+            return None
         if any(skip in src.lower() for skip in ("logo", "icon", "avatar", "flag")):
-            continue
-
+            return None
         return src if src.startswith("http") else f"https://3dsky.org{src}"
 
-    # Last resort: biggest <img> by natural dimensions
-    imgs = await page.query_selector_all("img")
-    best_src, best_area = "", 0
-    for img in imgs:
-        src = await img.get_attribute("src") or ""
-        if not src or src.endswith(".svg"):
+    # Click the first thumbnail in the left-column strip. This loads the
+    # full-size version into the main canvas, making it the largest image
+    # on the page by natural dimensions.
+    for sel in [
+        ".swiper-slide:first-child img",
+        ".swiper-slide img",
+        "[class*='thumb'] img",
+        "[class*='thumbnail'] img",
+        "[class*='gallery'] img",
+        "[class*='preview'] img",
+    ]:
+        thumb = await page.query_selector(sel)
+        if not thumb:
             continue
-        if any(skip in src.lower() for skip in ("logo", "icon", "avatar")):
-            continue
-        w = await img.evaluate("e => e.naturalWidth") or 0
-        h = await img.evaluate("e => e.naturalHeight") or 0
-        if w * h > best_area:
-            best_area = w * h
-            best_src = src
+        try:
+            await thumb.click()
+            await asyncio.sleep(1.5)
+        except Exception:
+            pass
+        break
 
-    if best_src:
-        return best_src if best_src.startswith("http") else f"https://3dsky.org{best_src}"
+    # Grab all images after the click and return the one with the most pixels.
+    img_data = await page.evaluate("""() => {
+        const attrs = ['src','srcset','data-src','data-lazy-src',
+                       'data-zoom','data-zoom-src','data-zoom-image',
+                       'data-original','data-full','data-fullsize',
+                       'data-large','data-src-zoom','data-original-src'];
+        return Array.from(document.querySelectorAll('img')).map(img => {
+            const out = { natural: img.naturalWidth * img.naturalHeight };
+            for (const a of attrs) out[a] = img.getAttribute(a) || '';
+            return out;
+        });
+    }""")
 
-    return None
+    def _best_src_for(d: dict) -> str:
+        for attr in _ZOOM_ATTRS:
+            val = (d.get(attr) or "").strip()
+            if val and not val.endswith(".svg"):
+                return val
+        srcset = (d.get("srcset") or "").strip()
+        if srcset:
+            return _best_srcset_url(srcset)
+        return (d.get("src") or d.get("data-src") or d.get("data-lazy-src") or "").strip()
+
+    best = max(
+        (d for d in img_data if _clean(_best_src_for(d))),
+        key=lambda d: d["natural"],
+        default=None,
+    )
+    return _clean(_best_src_for(best)) if best else None
 
 
 async def process_model(page, model_name: str, output_path: Path) -> bool:
@@ -200,12 +258,12 @@ async def process_model(page, model_name: str, output_path: Path) -> bool:
 
 
 async def main():
-    zip_files = sorted(MODELS_DIR.glob("*.zip"))
-    if not zip_files:
-        print(f"No .zip files found in: {MODELS_DIR}")
+    archive_files = sorted(f for f in MODELS_DIR.iterdir() if f.is_file() and _is_archive(f))
+    if not archive_files:
+        print(f"No archive files found in: {MODELS_DIR}")
         return
 
-    print(f"Found {len(zip_files)} zip file(s).\n")
+    print(f"Found {len(archive_files)} archive(s).\n")
 
     async with async_playwright() as pw:
         browser = await pw.chromium.launch(headless=True)
@@ -221,11 +279,11 @@ async def main():
         page = await ctx.new_page()
 
         ok_count = fail_count = 0
-        for i, zip_path in enumerate(zip_files, 1):
-            model_name = zip_path.stem
+        for i, zip_path in enumerate(archive_files, 1):
+            model_name = _archive_stem(zip_path)
             output_path = zip_path.parent / f"{model_name}.png"
 
-            print(f"[{i}/{len(zip_files)}] {model_name}")
+            print(f"[{i}/{len(archive_files)}] {model_name}")
 
             if output_path.exists():
                 print(f"  Skipping — image already exists.\n")
@@ -239,7 +297,7 @@ async def main():
                 fail_count += 1
 
             print()
-            if i < len(zip_files):
+            if i < len(archive_files):
                 await asyncio.sleep(1.5)  # polite delay between requests
 
         await browser.close()
