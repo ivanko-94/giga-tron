@@ -1,0 +1,2 @@
+# The script must keep its Windows line endings, also in a raw download.
+*.bat -text
